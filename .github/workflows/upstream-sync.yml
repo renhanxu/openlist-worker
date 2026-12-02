@@ -1,0 +1,79 @@
+name: upstream-sync
+
+# 每天北京时间 09:07（UTC 01:07，避开整点高峰减少调度延迟）自动检查上游 OpenListTeam/OpenList-Worker：
+#   有更新 → 快照式同步 + 重打本地部署补丁 → 推送 → 触发 deploy.yml 部署到 Cloudflare Workers
+#   无更新 → 仅提交心跳（防 GitHub「60 天无仓库活动停用定时任务」）
+# 本地补丁内容（每次同步后重打；上游写法变化导致补丁失效时显式报错留人工处理）：
+#   wrangler.jsonc: Worker 名 openlist、开启 workers.dev 访问、KV 绑定、DB_CIPHER=aes-256-gcm
+#   .github/workflows/deploy.yml: 本仓库自定义部署工作流（上游没有）
+
+on:
+  schedule:
+    - cron: '7 1 * * *'   # UTC 01:07 = 北京时间 09:07
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 同步上游（快照式，重打部署补丁）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/OpenListTeam/OpenList-Worker.git
+          git fetch upstream main
+          echo "上游 HEAD: $(git rev-parse --short upstream/main) $(git log -1 --format='%s' upstream/main)"
+
+          # 1. 备份本仓库自有文件
+          mkdir -p /tmp/keep/.github/workflows
+          cp .github/workflows/deploy.yml /tmp/keep/.github/workflows/deploy.yml
+          cp .github/workflows/upstream-sync.yml /tmp/keep/.github/workflows/upstream-sync.yml
+
+          # 2. 工作区/索引整体替换为上游树（含上游已删除的文件）
+          git rm -rq .
+          git checkout upstream/main -- .
+          git clean -fdq
+
+          # 3. 恢复自有文件
+          cp /tmp/keep/.github/workflows/deploy.yml .github/workflows/deploy.yml
+          cp /tmp/keep/.github/workflows/upstream-sync.yml .github/workflows/upstream-sync.yml
+
+          # 4. 重打 wrangler.jsonc 部署补丁（逐项校验，任一失败即报错留人工）
+          P=wrangler.jsonc
+          sed -i 's/"name": "openlist-tsworkers"/"name": "openlist"/' $P
+          grep -q '"name": "openlist",' $P || { echo "::error::补丁失效：Worker 名"; exit 1; }
+          sed -i 's/"workers_dev": false/"workers_dev": true/' $P
+          grep -q '"workers_dev": true,' $P || { echo "::error::补丁失效：workers_dev"; exit 1; }
+          sed -i 's/"DB_CIPHER": "none"/"DB_CIPHER": "aes-256-gcm"/' $P
+          grep -q '"DB_CIPHER": "aes-256-gcm",' $P || { echo "::error::补丁失效：DB_CIPHER"; exit 1; }
+          sed -i 's|//  "kv_namespaces"|"kv_namespaces"|' $P
+          grep -Eq '^\s*"kv_namespaces"' $P || { echo "::error::补丁失效：KV 绑定"; exit 1; }
+
+          # 5. 判定是否有实际变化（心跳文件不算）
+          echo "last upstream-sync check: $(date -u +%F)" > .github/upstream-sync-heartbeat.txt
+          git add -A
+          if git diff --cached --quiet -- . ':(exclude).github/upstream-sync-heartbeat.txt'; then
+            echo "上游无更新，仅提交心跳。"
+            git commit -m "chore: 每日同步检查心跳 $(date -u +%F) [skip ci]" || echo "心跳无变化，无需提交"
+            git push || true
+            exit 0
+          fi
+
+          UP_SHA=$(git rev-parse --short upstream/main)
+          UP_MSG=$(git log -1 --format='%s' upstream/main)
+          git commit -m "sync: 同步上游 ${UP_SHA} ${UP_MSG}（快照同步，重打部署补丁）"
+          git push
+          echo "已同步上游更新，触发部署…"
+          gh workflow run deploy.yml --ref main
