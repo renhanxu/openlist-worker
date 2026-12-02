@@ -76,4 +76,4 @@ jobs:
           git commit -m "sync: 同步上游 ${UP_SHA} ${UP_MSG}（快照同步，重打部署补丁）"
           git push
           echo "已同步上游更新，触发部署…"
-          gh workflow run deploy.yml --ref main
+          gh workflow run deploy.yml --ref main --repo renhanxu/openlist-worker
